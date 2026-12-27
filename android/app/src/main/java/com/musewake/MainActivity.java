@@ -2,6 +2,7 @@ package com.musewake;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.NotificationManager;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
@@ -23,6 +24,8 @@ public class MainActivity extends Activity {
 
     private TextView status;
     private Button toggleButton;
+    private Button overlayButton;
+    private Button fullScreenButton;
     private SharedPreferences prefs;
 
     @Override
@@ -41,8 +44,10 @@ public class MainActivity extends Activity {
         layout.addView(title);
 
         TextView hint = new TextView(this);
-        hint.setText("Скажи «Эй, Мус, приём» — откроется Muse (ассистент "
-                + "по умолчанию). Распознавание офлайн, аудио никуда не уходит.");
+        hint.setText("Скажи «Эй, Мус, приём», а следом команду: «открой ютюб», "
+                + "«вруби дискорд», «открой телеграм» и т.п. Без команды "
+                + "откроется Muse (ассистент по умолчанию) для диктовки. "
+                + "Распознавание офлайн, аудио никуда не уходит.");
         layout.addView(hint);
 
         status = new TextView(this);
@@ -56,6 +61,14 @@ public class MainActivity extends Activity {
         batteryButton.setText("Отключить оптимизацию батареи для Muse Wake");
         batteryButton.setOnClickListener(v -> requestBatteryExemption());
         layout.addView(batteryButton);
+
+        overlayButton = new Button(this);
+        overlayButton.setOnClickListener(v -> requestOverlayPermission());
+        layout.addView(overlayButton);
+
+        fullScreenButton = new Button(this);
+        fullScreenButton.setOnClickListener(v -> requestFullScreenPermission());
+        layout.addView(fullScreenButton);
 
         CheckBox autostart = new CheckBox(this);
         autostart.setText("Запускать слушатель после перезагрузки телефона");
@@ -83,6 +96,18 @@ public class MainActivity extends Activity {
     }
 
     private void refresh() {
+        boolean overlay = Settings.canDrawOverlays(this);
+        overlayButton.setText(overlay
+                ? "Поверх других приложений: разрешено ✓"
+                : "Разрешить «поверх других приложений» (нужно, чтобы Muse открывался)");
+        boolean fullScreen = true;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            NotificationManager nm = getSystemService(NotificationManager.class);
+            fullScreen = nm != null && nm.canUseFullScreenIntent();
+        }
+        fullScreenButton.setText(fullScreen
+                ? "Полноэкранные уведомления: разрешено ✓"
+                : "Разрешить полноэкранные уведомления (запасной путь открытия)");
         boolean enabled = prefs.getBoolean(PREF_ENABLED, false);
         if (!ModelStore.isReady(this)) {
             status.setText("Модель распознавания ещё не скачана (~45 МБ, "
@@ -158,6 +183,34 @@ public class MainActivity extends Activity {
                     Manifest.permission.RECORD_AUDIO,
                     Manifest.permission.POST_NOTIFICATIONS}, 1);
         }
+    }
+
+    private void requestOverlayPermission() {
+        if (Settings.canDrawOverlays(this)) {
+            Toast.makeText(this, "Уже разрешено", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        // Без этого Android/realme молча блокирует открытие Muse из фона.
+        Intent intent = new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                Uri.parse("package:" + getPackageName()));
+        startActivity(intent);
+    }
+
+    private void requestFullScreenPermission() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            Toast.makeText(this, "На этом Android разрешение не требуется",
+                    Toast.LENGTH_SHORT).show();
+            return;
+        }
+        NotificationManager nm = getSystemService(NotificationManager.class);
+        if (nm != null && nm.canUseFullScreenIntent()) {
+            Toast.makeText(this, "Уже разрешено", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        Intent intent = new Intent(
+                Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT,
+                Uri.parse("package:" + getPackageName()));
+        startActivity(intent);
     }
 
     private void requestBatteryExemption() {

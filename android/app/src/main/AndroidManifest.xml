@@ -8,6 +8,24 @@
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <uses-permission android:name="android.permission.VIBRATE" />
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Открытие Muse/приложений из фона: exemption от блокировки BAL -->
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
+
+    <!-- Видимость пакетов для getLaunchIntentForPackage (Android 11+) -->
+    <queries>
+        <package android:name="com.google.android.youtube" />
+        <package android:name="com.discord" />
+        <package android:name="com.valvesoftware.android.steam.community" />
+        <package android:name="com.roblox.client" />
+        <package android:name="org.telegram.messenger" />
+        <package android:name="com.whatsapp" />
+        <package android:name="com.spotify.music" />
+        <package android:name="ai.opencode.mobilecode" />
+        <intent>
+            <action android:name="android.intent.action.ASSIST" />
+        </intent>
+    </queries>
 
     <application
         android:label="Muse Wake"

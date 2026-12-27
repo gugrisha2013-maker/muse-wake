@@ -11,6 +11,7 @@ public final class PhraseMatcher {
             "эй мусс приём",
             "эй муз приём",
             "эй мос приём",
+            "эй муж приём",
     };
 
     private static final Set<String> NORMALIZED = new HashSet<>();
