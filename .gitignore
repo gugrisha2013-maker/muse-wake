@@ -1,0 +1,10 @@
+android/local.properties
+android/app/build/
+android/build/
+android/.gradle/
+windows/dist/
+windows/build/
+windows/__pycache__/
+__pycache__/
+*.apk
+*.exe
