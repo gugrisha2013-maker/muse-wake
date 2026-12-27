@@ -7,16 +7,17 @@ import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Intent;
 import android.content.pm.ServiceInfo;
-import android.media.AudioManager;
-import android.media.ToneGenerator;
+import android.graphics.Color;
+import android.graphics.PixelFormat;
+import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
-import android.os.VibrationEffect;
-import android.os.Vibrator;
 import android.provider.Settings;
-import android.util.Log;
+import android.view.Gravity;
+import android.view.WindowManager;
+import android.widget.TextView;
 
 import org.vosk.Model;
 import org.vosk.Recognizer;
@@ -29,25 +30,24 @@ import java.io.IOException;
  * Foreground-сервис слушателя. Распознавание полностью офлайн (Vosk),
  * аудио никуда не отправляется.
  *
- * v2: голый startActivity(ACTION_ASSIST) из фона Android/realme молча
- * блокирует (background activity launch), поэтому запуск идёт через
- * full-screen intent уведомление и/или разрешение «поверх других
- * приложений» (exemption от BAL). После фразы — окно команд ~6 секунд,
- * затем микрофон ставится на паузу, чтобы не мешать диктовке в Muse.
+ * v3: один распознаватель с единой грамматикой «фраза / фраза+команда /
+ * команда» — команда одной связкой больше не теряется при переключении
+ * грамматик. После фразы без команды — окно команд ~6 секунд с видимым
+ * откликом: overlay-пузырь «Слушаю команду…» (если дано «поверх других
+ * приложений») или уведомление высокой важности. Разные сигналы на
+ * «услышал / понял / не понял». Все события — в DiagLog для скрина.
+ * После открытия микрофон на паузе 60 секунд, чтобы не мешать диктовке.
  */
 public class WakeService extends Service implements RecognitionListener {
-    private static final String TAG = "MuseWake";
     private static final String CHANNEL = "muse_wake";
-    private static final String CHANNEL_ALERT = "muse_wake_alert";
-    private static final long COOLDOWN_MS = 5000;
     private static final long COMMAND_WINDOW_MS = 6000;
+    private static final long PENDING_WAKE_MS = 1400;
     private static final long MIC_PAUSE_MS = 60000;
     private static final int NOTIF_FOREGROUND = 1;
-    private static final int NOTIF_LAUNCH = 2;
 
     public static final String ACTION_RESUME = "com.musewake.RESUME";
 
-    private enum State { WAKE, COMMAND, PAUSED }
+    private enum State { WAKE, PENDING_WAKE, COMMAND, PAUSED }
 
     public static volatile boolean running = false;
 
@@ -56,12 +56,19 @@ public class WakeService extends Service implements RecognitionListener {
     private Recognizer recognizer;
     private Model model;
     private State state = State.WAKE;
-    private long lastTrigger = 0;
+    private String lastPartialLogged = "";
+    private TextView bubble;
 
+    private final Runnable pendingTimeout = () -> {
+        if (state == State.PENDING_WAKE) {
+            DiagLog.log(this, "Фраза без команды одной связкой — окно команд");
+            enterCommandWindow();
+        }
+    };
     private final Runnable commandTimeout = () -> {
         if (state == State.COMMAND) {
-            Log.i(TAG, "Окно команд: тишина/таймаут, открываю Muse");
-            openAssistant();
+            DiagLog.log(this, "Окно команд: тишина/таймаут — открываю Muse");
+            openAssistantNotUnderstood();
         }
     };
     private final Runnable resumeRunnable = this::resumeListening;
@@ -73,21 +80,33 @@ public class WakeService extends Service implements RecognitionListener {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        startForegroundWithNotification("Скажи: «Эй, Мус, приём»", false);
+        startForegroundWithNotification(listeningText(), false);
         if (intent != null && ACTION_RESUME.equals(intent.getAction())) {
             resumeListening();
             return START_STICKY;
         }
         if (!ModelStore.isReady(this)) {
-            Log.w(TAG, "Модель ещё не скачана, сервис остановлен");
+            DiagLog.log(this, "Модель ещё не скачана, сервис остановлен");
             stopSelf();
             return START_NOT_STICKY;
         }
         if (speechService == null) {
+            DiagLog.log(this, "Сервис запущен. " + Launcher.permissionSnapshot(this));
+            if (!Launcher.canLaunchFromBackground(this)) {
+                DiagLog.log(this, "ВНИМАНИЕ: нет разрешений для открытия из фона "
+                        + "(поверх/полноэкранные) — открытие может молча блокироваться");
+            }
             new Thread(this::initRecognizer, "muse-wake-init").start();
         }
         running = true;
         return START_STICKY;
+    }
+
+    private String listeningText() {
+        if (!Launcher.canLaunchFromBackground(this)) {
+            return "⚠ Нет разрешений для открытия из фона — открой приложение";
+        }
+        return "Скажи: «Эй, Мус, приём»";
     }
 
     private void createChannels() {
@@ -95,12 +114,8 @@ public class WakeService extends Service implements RecognitionListener {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             nm.createNotificationChannel(new NotificationChannel(
                     CHANNEL, "Muse Wake", NotificationManager.IMPORTANCE_LOW));
-            NotificationChannel alert = new NotificationChannel(
-                    CHANNEL_ALERT, "Muse Wake: открытие",
-                    NotificationManager.IMPORTANCE_HIGH);
-            alert.setDescription("Открытие Muse и приложений по голосовой команде");
-            nm.createNotificationChannel(alert);
         }
+        Launcher.createAlertChannel(this);
     }
 
     private void startForegroundWithNotification(String text, boolean paused) {
@@ -132,126 +147,228 @@ public class WakeService extends Service implements RecognitionListener {
     }
 
     private void updateNotification(String text, boolean paused) {
-        // startForeground с тем же id обновляет уведомление сервиса.
         startForegroundWithNotification(text, paused);
     }
 
     private void initRecognizer() {
         try {
             model = new Model(ModelStore.modelDir(this).getAbsolutePath());
+            // Одна грамматика на всё: фраза, фраза+команда, голые команды.
             recognizer = new Recognizer(model, 16000f,
-                    PhraseMatcher.grammarJson());
+                    CommandMatcher.unifiedGrammarJson());
             speechService = new SpeechService(recognizer, 16000f);
             handler.post(() -> {
                 if (state != State.PAUSED) speechService.startListening(this);
             });
-            Log.i(TAG, "Слушатель запущен");
+            DiagLog.log(this, "Слушатель запущен, единая грамматика ("
+                    + CommandMatcher.grammarPhrases().size() + " фраз)");
         } catch (IOException e) {
-            Log.e(TAG, "Не удалось запустить распознавание", e);
+            DiagLog.log(this, "Не удалось запустить распознавание: " + e);
             stopSelf();
         }
     }
 
-    // --- Срабатывание и окно команд ---
+    // --- Распознавание и состояния ---
 
-    private void onWakePhrase() {
-        long now = System.currentTimeMillis();
-        if (state != State.WAKE || now - lastTrigger < COOLDOWN_MS) return;
-        lastTrigger = now;
-        Log.i(TAG, "Срабатывание: эй мус приём, окно команд");
-        confirmFeedback();
-        state = State.COMMAND;
-        if (recognizer != null) {
-            recognizer.setGrammar(CommandMatcher.grammarJson());
-            recognizer.reset();
+    private void handleText(String text, boolean isFinal) {
+        String clean = CommandMatcher.clean(text);
+        if (clean.isEmpty()) return;
+        if (isFinal) {
+            DiagLog.log(this, "Распознано (final): «" + text + "»");
+            lastPartialLogged = "";
+        } else if (!clean.equals(lastPartialLogged)) {
+            DiagLog.log(this, "Распознано (partial): «" + text + "»");
+            lastPartialLogged = clean;
         }
+        CommandMatcher.Match match = CommandMatcher.match(text);
+        switch (state) {
+            case WAKE:
+            case PENDING_WAKE:
+                handleWakeState(text, isFinal, match);
+                break;
+            case COMMAND:
+                handleCommandState(text, isFinal, match);
+                break;
+            default:
+                break;
+        }
+    }
+
+    private void handleWakeState(String text, boolean isFinal,
+                                 CommandMatcher.Match match) {
+        if (match.kind == CommandMatcher.Kind.WAKE_COMMAND) {
+            handler.removeCallbacks(pendingTimeout);
+            DiagLog.log(this, "Понял одной связкой: «" + match.matchedPhrase
+                    + "» -> " + match.pkg);
+            Launcher.feedbackUnderstood(this);
+            openPackage(match.pkg);
+            return;
+        }
+        if (match.kind == CommandMatcher.Kind.WAKE_ONLY) {
+            if (isFinal) {
+                // Высказывание закончилось только фразой — окно команд.
+                handler.removeCallbacks(pendingTimeout);
+                if (state == State.WAKE) Launcher.feedbackHeard(this);
+                DiagLog.log(this, "Фраза услышана, команды в той же фразе нет");
+                enterCommandWindow();
+            } else {
+                // Partial: команда может ещё договориться одной связкой.
+                if (state == State.WAKE) {
+                    state = State.PENDING_WAKE;
+                    Launcher.feedbackHeard(this);
+                    DiagLog.log(this, "Фраза услышана (partial), жду возможную "
+                            + "команду одной связкой…");
+                }
+                handler.removeCallbacks(pendingTimeout);
+                handler.postDelayed(pendingTimeout, PENDING_WAKE_MS);
+            }
+            return;
+        }
+        if (match.kind == CommandMatcher.Kind.BARE_COMMAND && isFinal) {
+            DiagLog.log(this, "Команда без фразы активации — игнор: «"
+                    + match.matchedPhrase + "»");
+        }
+    }
+
+    private void handleCommandState(String text, boolean isFinal,
+                                    CommandMatcher.Match match) {
+        if (match.kind == CommandMatcher.Kind.WAKE_COMMAND
+                || match.kind == CommandMatcher.Kind.BARE_COMMAND) {
+            handler.removeCallbacks(commandTimeout);
+            DiagLog.log(this, "Команда понята: «" + match.matchedPhrase
+                    + "» -> " + match.pkg);
+            Launcher.feedbackUnderstood(this);
+            openPackage(match.pkg);
+            return;
+        }
+        if (match.kind == CommandMatcher.Kind.WAKE_ONLY && isFinal) {
+            DiagLog.log(this, "Снова фраза в окне команд — окно продлено");
+            handler.removeCallbacks(commandTimeout);
+            handler.postDelayed(commandTimeout, COMMAND_WINDOW_MS);
+            return;
+        }
+        if (isFinal && match.kind == CommandMatcher.Kind.NONE) {
+            handler.removeCallbacks(commandTimeout);
+            DiagLog.log(this, "Не понял команду «" + text + "» — открываю Muse");
+            openAssistantNotUnderstood();
+        }
+    }
+
+    private void enterCommandWindow() {
+        state = State.COMMAND;
+        showHeardFeedback();
         updateNotification("Слушаю команду: «открой ютюб»…", false);
         handler.removeCallbacks(commandTimeout);
         handler.postDelayed(commandTimeout, COMMAND_WINDOW_MS);
     }
 
-    private void onCommandText(String text, boolean isFinal) {
-        String pkg = CommandMatcher.matchPackage(text);
-        if (pkg != null) {
-            Log.i(TAG, "Команда: " + text + " -> " + pkg);
-            handler.removeCallbacks(commandTimeout);
-            openPackage(pkg);
-        } else if (isFinal) {
-            String norm = PhraseMatcher.normalize(text);
-            if (!norm.isEmpty() && !norm.equals("[unk]")) {
-                Log.i(TAG, "Неизвестная команда «" + text + "», открываю Muse");
-                handler.removeCallbacks(commandTimeout);
-                openAssistant();
-            }
-            // [unk]/пусто: ждём дальше до таймаута окна.
-        }
-    }
-
-    // --- Запуск приложений надёжно из фона ---
-
-    private void openAssistant() {
-        Intent assist = new Intent(Intent.ACTION_ASSIST);
-        assist.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-        launchReliably(assist, "Muse");
-        pauseMicrophone();
-    }
+    // --- Открытие ---
 
     private void openPackage(String pkg) {
-        Intent launch = getPackageManager().getLaunchIntentForPackage(pkg);
-        if (launch == null) {
-            Log.w(TAG, "Приложение не установлено: " + pkg + ", открываю Muse");
-            openAssistant();
-            return;
+        showBubble("Открываю: " + CommandMatcher.nameForPackage(pkg));
+        cancelHeardNotification();
+        if (!Launcher.launchPackage(this, pkg)) {
+            DiagLog.log(this, "Приложение не установлено, открываю Muse вместо него");
+            Launcher.launchAssistant(this);
         }
-        launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-        launchReliably(launch, CommandMatcher.nameForPackage(pkg));
         pauseMicrophone();
     }
 
-    /**
-     * Прямой startActivity из фона Android 10+ блокирует, если нет
-     * exemption. Exemption дают: разрешение «поверх других приложений»
-     * и full-screen intent уведомление. Комбинируем оба пути.
-     */
-    private void launchReliably(Intent target, String label) {
-        boolean overlay = Settings.canDrawOverlays(this);
-        boolean directOk = false;
-        try {
-            startActivity(target);
-            directOk = true;
-            Log.i(TAG, "startActivity(" + label + ") вызван, overlay=" + overlay);
-        } catch (Exception e) {
-            Log.e(TAG, "startActivity(" + label + ") упал", e);
-        }
-        if (overlay && directOk) return; // exemption есть, этого достаточно
+    private void openAssistantNotUnderstood() {
+        Launcher.feedbackNotUnderstood(this);
+        showBubble("Не понял — открываю Muse");
+        cancelHeardNotification();
+        Launcher.launchAssistant(this);
+        pauseMicrophone();
+    }
 
-        // Full-screen intent: система сама открывает activity поверх всего.
+    // --- Видимый отклик «услышал»: пузырь или уведомление ---
+
+    private void showHeardFeedback() {
+        if (Settings.canDrawOverlays(this)) {
+            showBubble("Слушаю команду…");
+        } else {
+            // Без «поверх» — уведомление высокой важности с кнопкой Muse.
+            NotificationManager nm = getSystemService(NotificationManager.class);
+            PendingIntent assistPi = PendingIntent.getActivity(
+                    this, Launcher.NOTIF_HEARD, Launcher.assistIntent(),
+                    PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+            Notification notification =
+                    new Notification.Builder(this, Launcher.CHANNEL_ALERT)
+                            .setContentTitle("Muse Wake: услышал!")
+                            .setContentText("Скажи команду: «открой ютюб»…")
+                            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                            .setPriority(Notification.PRIORITY_HIGH)
+                            .setContentIntent(assistPi)
+                            .addAction(new Notification.Action.Builder(
+                                    null, "Открыть Muse", assistPi).build())
+                            .setAutoCancel(true)
+                            .setTimeoutAfter(COMMAND_WINDOW_MS + 2000)
+                            .build();
+            try {
+                nm.notify(Launcher.NOTIF_HEARD, notification);
+                DiagLog.log(this, "Отклик: уведомление «Услышал!» (нет разрешения поверх)");
+            } catch (Exception e) {
+                DiagLog.log(this, "Уведомление «Услышал» упало: " + e);
+            }
+        }
+    }
+
+    private void cancelHeardNotification() {
         NotificationManager nm = getSystemService(NotificationManager.class);
-        boolean canFullScreen = true;
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            canFullScreen = nm.canUseFullScreenIntent();
-        }
-        PendingIntent fullScreenPi = PendingIntent.getActivity(
-                this, NOTIF_LAUNCH, target,
-                PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
-        Notification notification = new Notification.Builder(this, CHANNEL_ALERT)
-                .setContentTitle("Muse Wake")
-                .setContentText("Открываю: " + label)
-                .setSmallIcon(android.R.drawable.ic_btn_speak_now)
-                .setCategory(Notification.CATEGORY_CALL)
-                .setPriority(Notification.PRIORITY_HIGH)
-                .setFullScreenIntent(fullScreenPi, true)
-                .setContentIntent(fullScreenPi)
-                .setAutoCancel(true)
-                .setTimeoutAfter(10000)
-                .build();
-        try {
-            nm.notify(NOTIF_LAUNCH, notification);
-            Log.i(TAG, "Full-screen intent уведомление показано, canUse="
-                    + canFullScreen);
-        } catch (Exception e) {
-            Log.e(TAG, "Не удалось показать full-screen уведомление", e);
-        }
+        if (nm != null) nm.cancel(Launcher.NOTIF_HEARD);
+    }
+
+    private void showBubble(String text) {
+        if (!Settings.canDrawOverlays(this)) return;
+        handler.post(() -> {
+            try {
+                WindowManager wm = getSystemService(WindowManager.class);
+                if (bubble == null) {
+                    bubble = new TextView(this);
+                    bubble.setTextColor(Color.WHITE);
+                    bubble.setTextSize(17);
+                    int padH = dp(18), padV = dp(10);
+                    bubble.setPadding(padH, padV, padH, padV);
+                    GradientDrawable bg = new GradientDrawable();
+                    bg.setColor(0xE6222222);
+                    bg.setCornerRadius(dp(24));
+                    bubble.setBackground(bg);
+                    WindowManager.LayoutParams params =
+                            new WindowManager.LayoutParams(
+                                    WindowManager.LayoutParams.WRAP_CONTENT,
+                                    WindowManager.LayoutParams.WRAP_CONTENT,
+                                    WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                                            | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
+                                    PixelFormat.TRANSLUCENT);
+                    params.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
+                    params.y = dp(48);
+                    wm.addView(bubble, params);
+                    DiagLog.log(this, "Отклик: overlay-пузырь «" + text + "»");
+                }
+                bubble.setText(text);
+            } catch (Exception e) {
+                DiagLog.log(this, "Overlay-пузырь не показался: " + e);
+                bubble = null;
+            }
+        });
+    }
+
+    private void hideBubble() {
+        handler.post(() -> {
+            if (bubble != null) {
+                try {
+                    getSystemService(WindowManager.class).removeView(bubble);
+                } catch (Exception ignored) {
+                }
+                bubble = null;
+            }
+        });
+    }
+
+    private int dp(int value) {
+        return (int) (value * getResources().getDisplayMetrics().density);
     }
 
     // --- Пауза микрофона ---
@@ -259,67 +376,39 @@ public class WakeService extends Service implements RecognitionListener {
     private void pauseMicrophone() {
         state = State.PAUSED;
         handler.removeCallbacks(commandTimeout);
+        handler.removeCallbacks(pendingTimeout);
+        handler.postDelayed(this::hideBubble, 1500);
         if (speechService != null) {
-            // stop() останавливает поток захвата — микрофон освобождается
-            // для диктовки в Muse/другом приложении.
+            // stop() останавливает захват — микрофон свободен для диктовки.
             speechService.stop();
         }
         updateNotification("Пауза микрофона на минуту, чтобы не мешать диктовке", true);
         handler.removeCallbacks(resumeRunnable);
         handler.postDelayed(resumeRunnable, MIC_PAUSE_MS);
-        Log.i(TAG, "Микрофон на паузе " + (MIC_PAUSE_MS / 1000) + " c");
+        DiagLog.log(this, "Микрофон на паузе " + (MIC_PAUSE_MS / 1000) + " c");
     }
 
     private void resumeListening() {
         handler.removeCallbacks(resumeRunnable);
         if (speechService == null) return;
         state = State.WAKE;
-        if (recognizer != null) {
-            recognizer.setGrammar(PhraseMatcher.grammarJson());
-            recognizer.reset();
-        }
+        lastPartialLogged = "";
+        if (recognizer != null) recognizer.reset();
         speechService.startListening(this);
-        updateNotification("Скажи: «Эй, Мус, приём»", false);
-        Log.i(TAG, "Слушатель возобновлён");
-    }
-
-    private void confirmFeedback() {
-        try {
-            ToneGenerator tone = new ToneGenerator(
-                    AudioManager.STREAM_NOTIFICATION, 80);
-            tone.startTone(ToneGenerator.TONE_PROP_BEEP, 150);
-        } catch (Exception ignored) {
-        }
-        try {
-            Vibrator vibrator = getSystemService(Vibrator.class);
-            if (vibrator != null) {
-                vibrator.vibrate(VibrationEffect.createOneShot(
-                        120, VibrationEffect.DEFAULT_AMPLITUDE));
-            }
-        } catch (Exception ignored) {
-        }
+        updateNotification(listeningText(), false);
+        DiagLog.log(this, "Слушатель возобновлён");
     }
 
     // --- RecognitionListener ---
 
     @Override
     public void onPartialResult(String hypothesis) {
-        String text = PhraseMatcher.extractText(hypothesis, "partial");
-        if (state == State.WAKE) {
-            if (PhraseMatcher.isWakePhrase(text)) onWakePhrase();
-        } else if (state == State.COMMAND) {
-            onCommandText(text, false);
-        }
+        handleText(PhraseMatcher.extractText(hypothesis, "partial"), false);
     }
 
     @Override
     public void onResult(String hypothesis) {
-        String text = PhraseMatcher.extractText(hypothesis, "text");
-        if (state == State.WAKE) {
-            if (PhraseMatcher.isWakePhrase(text)) onWakePhrase();
-        } else if (state == State.COMMAND) {
-            onCommandText(text, true);
-        }
+        handleText(PhraseMatcher.extractText(hypothesis, "text"), true);
     }
 
     @Override
@@ -329,7 +418,7 @@ public class WakeService extends Service implements RecognitionListener {
 
     @Override
     public void onError(Exception exception) {
-        Log.e(TAG, "Ошибка распознавания", exception);
+        DiagLog.log(this, "Ошибка распознавания: " + exception);
     }
 
     @Override
@@ -341,7 +430,10 @@ public class WakeService extends Service implements RecognitionListener {
     public void onDestroy() {
         running = false;
         handler.removeCallbacks(commandTimeout);
+        handler.removeCallbacks(pendingTimeout);
         handler.removeCallbacks(resumeRunnable);
+        hideBubble();
+        cancelHeardNotification();
         if (speechService != null) {
             speechService.stop();
             speechService.shutdown();
